@@ -136,8 +136,8 @@ Later in the same stack (or in a separate downstream Stack Loader), you load an 
 **How it works:**
 *   **Contextual Matching:** The `PromptStackLoader` checks its accumulated context for the variable `scene`. If it finds `cafe`, it swaps the entire `ps_switch` block with `sitting at table, holding a coffee cup`.
 *   **Shared Results (Fallthrough):** You can share a single result across multiple cases by separating them with pipes (e.g., `| swimming pool | beach: splashing water`).
-*   **Default Fallback:** If the variable resolves to something else, or isn't defined at all, it outputs the `default:` branch.
-*   **Safe "Pass-Through":** If the variable `scene` is completely missing from the upstream context, the macro safely resolves to the `default:` fallback (or an empty string if no default is provided) to prevent syntax errors.
+*   **Default Fallback:** If the variable does not match any listed case — including when it is empty or undefined and no `| :` case is provided — it outputs the `default:` branch.
+*   **Empty / Unset Matching (`| :`):** You can explicitly match an unset, empty, or whitespace-only variable using an empty case label before `:` (e.g., `{ps_switch(accessory) | :scarf| default:__^accessory__}`). When `| :` is present, it matches unset/empty variables before `default:` (and falls through to other cases / `default:` when the variable is non-empty). Existing `ps_switch` blocks without `| :` remain unchanged: unset/empty variables still fall back to `default:` (or an empty string if no `default:` is defined).
 
 > **Note:** Because `ps_switch` runs as a stack-level macro *before* core prompt evaluation, it relies entirely on variables defined in *previous* files in the stack. If you assign a variable and attempt to switch on it within the **exact same file**, it will use the old upstream value instead.
 

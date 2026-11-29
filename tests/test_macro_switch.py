@@ -121,3 +121,34 @@ def test_macro_switch_space_agnostic():
     # Context variable comes in with newlines and spaces
     vars1 = {"scene": {"o1": "\n  haha\n"}}
     assert loader._resolve_switch_macros(prompt, vars1).strip() == "found it"
+
+
+def test_macro_switch_empty_and_unset_case():
+    loader = PromptStackLoader()
+    prompt = "{ps_switch(item) | :fallback| default:__^item__}"
+
+    # Unset variable matches empty case `| :`
+    assert loader._resolve_switch_macros(prompt, {}) == "fallback"
+    assert loader._resolve_switch_macros(prompt, {"other": {"o1": "x"}}) == "fallback"
+
+    # Empty dict or empty/whitespace-only values match empty case `| :`
+    assert loader._resolve_switch_macros(prompt, {"item": {}}) == "fallback"
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": ""}}) == "fallback"
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": "  \n\t "}}) == "fallback"
+
+    # Non-empty value skips `| :` and hits `| default:`
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": "scarf"}}) == "__^item__"
+
+    # Merged bucket containing both empty and non-empty should NOT falsely match `| :`
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": "", "o2": "scarf"}}) == "__^item__"
+
+
+def test_macro_switch_empty_case_with_specific_cases_and_fallthrough():
+    loader = PromptStackLoader()
+    prompt = "{ps_switch(item) | none | :default_item| hat: cap | default: __^item__}"
+
+    assert loader._resolve_switch_macros(prompt, {}) == "default_item"
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": ""}}) == "default_item"
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": "none"}}) == "default_item"
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": "hat"}}).strip() == "cap"
+    assert loader._resolve_switch_macros(prompt, {"item": {"o1": "ribbon"}}).strip() == "__^item__"

@@ -1412,7 +1412,9 @@ class PromptStackLoader:
                 continue
 
             var_name = m.group(1).strip()
-            var_values = [str(v).strip() for v in context.get(var_name, {}).values()]
+            var_values = [
+                s for s in (str(v).strip() for v in context.get(var_name, {}).values()) if s
+            ] or [""]
 
             matched_res = ""
             default_res = ""
