@@ -306,7 +306,7 @@ class PromptStackLoader:
                 "inline_stack": ("STRING", {
                     "multiline": True,
                     "default": "",
-                    "tooltip": "List of text paths to load sequentially (relative resolve against base_dir).\n- Use 'set:name=value' and '${name}' for template placeholders.\n- Use 'import:path' to include another stack file.\n- Use 'random:folder' to pick a random file.\n- Prefix with 'remove:' to exclude a path.\n- Use 'replace:old|new' to swap a path in-place.\n- Lines starting with # are ignored."
+                    "tooltip": "List of text paths to load sequentially (relative resolve against base_dir).\n- Use 'set:name=value' and '${name}' for template placeholders.\n- Use 'import:path' to include another stack file.\n- Use 'random:folder' or 'random:folder/{a.txt, b.txt}' to pick a random file.\n- Prefix with 'remove:' to exclude a path.\n- Use 'replace:old|new' to swap a path in-place.\n- Lines starting with # are ignored."
                 }),
                 "override_context": ("BOOLEAN", {
                     "default": False,
@@ -368,6 +368,7 @@ class PromptStackLoader:
     MAX_TEMPLATE_VARS = 128
     MAX_VAR_VALUE_LEN = 1024
     MAX_LINE_LEN = 2048
+    MAX_RANDOM_CHOICES = 256
     _debug_log: bool = False
 
     @classmethod
@@ -378,16 +379,6 @@ class PromptStackLoader:
     def set_debug_log(cls, enabled: bool) -> None:
         cls._debug_log = bool(enabled)
     _VAR_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-    # Single-pass O(N) template tokenizer (disjoint branches, no nested quantifiers -> ReDoS-safe).
-    # Supports: `$$` (literal `$`), `$name`, `${name}`, and Bash-style `${name:-default}`.
-    _TEMPLATE_TOKEN_RE = re.compile(
-        r"\$(?:"
-        r"(?P<escaped>\$)"
-        r"|(?P<named>[a-zA-Z_][a-zA-Z0-9_]*)"
-        r"|\{(?P<braced>[a-zA-Z_][a-zA-Z0-9_]*)(?::-(?P<default>[^}]*))?\}"
-        r"|(?P<invalid>)"
-        r")"
-    )
     _IMPORT_BEGIN_PREFIX = "__ps_begin_import__:"
     _IMPORT_END_PREFIX = "__ps_end_import__:"
 
@@ -417,11 +408,57 @@ class PromptStackLoader:
         )
 
     @classmethod
+    def _has_random_braces(cls, raw_spec: str) -> bool:
+        return "{" in raw_spec or "}" in raw_spec
+
+    @classmethod
+    def _parse_random_brace_spec(
+        cls,
+        raw_spec: str,
+        log_warnings: bool = True,
+    ) -> Optional[Tuple[str, List[str], str]]:
+        """
+        Parses a brace-selection `random:` spec of the form `<prefix>{item1, item2, ...}<suffix>`.
+
+        Returns `(prefix, items, suffix)` with forward-slash normalization, or `None` if
+        the brace syntax is malformed, nested, multi-group, empty, or exceeds `MAX_RANDOM_CHOICES`.
+        """
+        if raw_spec.count("{") != 1 or raw_spec.count("}") != 1:
+            if log_warnings:
+                print(f"[Adaptive Prompts] Warning: Invalid 'random:' brace syntax '{raw_spec}' (expected a single '{{...}}' selection group). Skipping.")
+            return None
+
+        open_idx = raw_spec.find("{")
+        close_idx = raw_spec.find("}")
+        if close_idx < open_idx:
+            if log_warnings:
+                print(f"[Adaptive Prompts] Warning: Invalid 'random:' brace syntax '{raw_spec}'. Skipping.")
+            return None
+
+        prefix = raw_spec[:open_idx].replace("\\", "/")
+        inner = raw_spec[open_idx + 1 : close_idx]
+        suffix = raw_spec[close_idx + 1 :].replace("\\", "/")
+
+        items = [part.strip().replace("\\", "/") for part in inner.split(",")]
+        items = [item for item in items if item]
+        if not items:
+            if log_warnings:
+                print(f"[Adaptive Prompts] Warning: Empty 'random:' selection list in '{raw_spec}'. Skipping.")
+            return None
+
+        if len(items) > cls.MAX_RANDOM_CHOICES:
+            if log_warnings:
+                print(f"[Adaptive Prompts] Warning: 'random:' selection list exceeds {cls.MAX_RANDOM_CHOICES} choices in '{raw_spec}'. Skipping.")
+            return None
+
+        return (prefix, items, suffix)
+
+    @classmethod
     def _canonicalize_scoped_ref(cls, ref_str: str, current_dir: str, resolved_base_dir: str) -> str:
         """
-        Resolves a file reference, `random:<dir>`, or `import:<stack>` that starts with
-        `./` or `../` against `current_dir` (the directory of the stack file where the
-        line is written) and converts it into a `resolved_base_dir`-relative path with
+        Resolves a file reference, `random:<dir>` / `random:<prefix>{...}`, or `import:<stack>`
+        that starts with `./` or `../` against `current_dir` (the directory of the stack file
+        where the line is written) and converts it into a `resolved_base_dir`-relative path with
         normalized forward slashes for cross-platform compatibility.
 
         Security: This function only translates relative coordinates; it does NOT grant
@@ -442,6 +479,24 @@ class PromptStackLoader:
 
         if "\x00" in core or ":" in core:
             return f"{prefix}{core}"
+
+        if prefix == "random:" and cls._has_random_braces(core):
+            parsed = cls._parse_random_brace_spec(core, log_warnings=False)
+            if parsed is None:
+                return f"{prefix}{core.replace(chr(92), '/')}"
+            brace_prefix, items, suffix = parsed
+            if current_dir and cls._is_current_dir_relative(brace_prefix) and "/" in brace_prefix:
+                dir_part, file_part = brace_prefix.rsplit("/", 1)
+                abs_dir = os.path.normpath(os.path.join(current_dir, dir_part))
+                try:
+                    rel_dir = os.path.relpath(abs_dir, resolved_base_dir).replace("\\", "/")
+                except ValueError:
+                    rel_dir = abs_dir.replace("\\", "/")
+                if rel_dir == ".":
+                    brace_prefix = file_part
+                else:
+                    brace_prefix = f"{rel_dir}/{file_part}"
+            return f"random:{brace_prefix}{{{', '.join(items)}}}{suffix}"
 
         core_norm = core.replace("\\", "/")
         if current_dir and cls._is_current_dir_relative(core_norm):
@@ -490,13 +545,39 @@ class PromptStackLoader:
         p = p.strip()
         if not p:
             return ""
-        for prefix in ("random:", "import:"):
-            if p.startswith(prefix):
-                core = p[len(prefix):].strip().replace("\\", "/")
-                if not core:
-                    return prefix
-                core = os.path.normpath(core).replace("\\", "/")
-                return f"{prefix}{core}"
+        if p.startswith("random:"):
+            core = p[len("random:"):].strip().replace("\\", "/")
+            if not core:
+                return "random:"
+            if cls._has_random_braces(core):
+                parsed = cls._parse_random_brace_spec(core, log_warnings=False)
+                if parsed is not None:
+                    brace_prefix, items, suffix = parsed
+                    if not brace_prefix or brace_prefix.startswith("/"):
+                        norm_prefix = brace_prefix
+                    elif "/" in brace_prefix:
+                        dir_part, file_part = brace_prefix.rsplit("/", 1)
+                        norm_dir = os.path.normpath(dir_part).replace("\\", "/") if dir_part else ""
+                        if norm_dir in ("", "."):
+                            norm_prefix = file_part
+                        else:
+                            norm_prefix = f"{norm_dir}/{file_part}"
+                    else:
+                        norm_prefix = brace_prefix
+                    norm_items = [
+                        item if item.startswith("/") else os.path.normpath(item).replace("\\", "/")
+                        for item in items
+                    ]
+                    return f"random:{norm_prefix}{{{','.join(norm_items)}}}{suffix}"
+                return f"random:{core}"
+            core = os.path.normpath(core).replace("\\", "/")
+            return f"random:{core}"
+        if p.startswith("import:"):
+            core = p[len("import:"):].strip().replace("\\", "/")
+            if not core:
+                return "import:"
+            core = os.path.normpath(core).replace("\\", "/")
+            return f"import:{core}"
         return os.path.normpath(p.replace("\\", "/")).replace("\\", "/")
 
     @classmethod
@@ -533,13 +614,14 @@ class PromptStackLoader:
         - `$var` and `${var}`: required variable (warns and skips line if undefined).
         - `${var:-default}`: optional variable with Bash-style default fallback used when
           `var` is unset or empty (`""`). `default` is treated as a literal string (never
-          recursively expanded).
+          recursively expanded) and supports balanced `{...}` braces (e.g.,
+          `${action:-random:lighting/{sunny.txt, rainy.txt}}`).
         - `$$`: literal `$`.
 
         Security:
         - Pure dictionary lookup (no `str.format`, no attribute/index lookup, no `eval`).
         - Strictly single-pass (substituted values and defaults are never re-parsed).
-        - Disjoint linear-time regex (immune to ReDoS).
+        - Linear-time single-pass scanner (immune to ReDoS).
         - Rejects control characters (`\\n`, `\\r`, `\\x00`) and enforces `MAX_LINE_LEN`.
         """
         if len(text) > cls.MAX_LINE_LEN:
@@ -553,9 +635,22 @@ class PromptStackLoader:
         out_parts = []
         total_len = 0
         pos = 0
-        for m in cls._TEMPLATE_TOKEN_RE.finditer(text):
-            literal_chunk = text[pos:m.start()]
-            if literal_chunk:
+        n = len(text)
+
+        while pos < n:
+            dollar_idx = text.find("$", pos)
+            if dollar_idx == -1:
+                tail = text[pos:]
+                total_len += len(tail)
+                if total_len > cls.MAX_LINE_LEN:
+                    if log_warnings:
+                        print(f"[Adaptive Prompts] Warning: Substituted line exceeds {cls.MAX_LINE_LEN} character limit in '{source_label}'. Skipping.")
+                    return None
+                out_parts.append(tail)
+                break
+
+            if dollar_idx > pos:
+                literal_chunk = text[pos:dollar_idx]
                 total_len += len(literal_chunk)
                 if total_len > cls.MAX_LINE_LEN:
                     if log_warnings:
@@ -563,18 +658,54 @@ class PromptStackLoader:
                     return None
                 out_parts.append(literal_chunk)
 
-            if m.group("escaped") is not None:
+            next_pos = dollar_idx + 1
+            if next_pos >= n:
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Invalid template syntax in '{source_label}' (line: '{text}'): invalid placeholder at position {dollar_idx}. Use '$$' for a literal '$'. Skipping.")
+                return None
+
+            ch = text[next_pos]
+            if ch == "$":
                 replacement = "$"
-            elif m.group("named") is not None:
-                var_name = m.group("named")
-                if var_name not in template_vars:
+                pos = next_pos + 1
+            elif ch == "{":
+                ident_start = next_pos + 1
+                ident_end = ident_start
+                if ident_start < n and text[ident_start].isascii() and (text[ident_start].isalpha() or text[ident_start] == "_"):
+                    ident_end += 1
+                    while ident_end < n and text[ident_end].isascii() and (text[ident_end].isalnum() or text[ident_end] == "_"):
+                        ident_end += 1
+
+                if ident_end == ident_start or ident_end >= n:
                     if log_warnings:
-                        print(f"[Adaptive Prompts] Warning: Undefined stack variable '${var_name}' in '{source_label}' (line: '{text}'). Skipping.")
+                        print(f"[Adaptive Prompts] Warning: Invalid template syntax in '{source_label}' (line: '{text}'): invalid placeholder at position {dollar_idx}. Use '$$' for a literal '$'. Skipping.")
                     return None
-                replacement = template_vars[var_name]
-            elif m.group("braced") is not None:
-                var_name = m.group("braced")
-                default_val = m.group("default")
+
+                var_name = text[ident_start:ident_end]
+                if text[ident_end] == "}":
+                    default_val = None
+                    pos = ident_end + 1
+                elif text.startswith(":-", ident_end):
+                    def_start = ident_end + 2
+                    scan = def_start
+                    brace_depth = 1
+                    while scan < n and brace_depth > 0:
+                        if text[scan] == "{":
+                            brace_depth += 1
+                        elif text[scan] == "}":
+                            brace_depth -= 1
+                        scan += 1
+                    if brace_depth != 0:
+                        if log_warnings:
+                            print(f"[Adaptive Prompts] Warning: Invalid template syntax in '{source_label}' (line: '{text}'): invalid placeholder at position {dollar_idx}. Use '$$' for a literal '$'. Skipping.")
+                        return None
+                    default_val = text[def_start : scan - 1]
+                    pos = scan
+                else:
+                    if log_warnings:
+                        print(f"[Adaptive Prompts] Warning: Invalid template syntax in '{source_label}' (line: '{text}'): invalid placeholder at position {dollar_idx}. Use '$$' for a literal '$'. Skipping.")
+                    return None
+
                 val = template_vars.get(var_name)
                 if val is not None and val != "":
                     replacement = val
@@ -584,9 +715,20 @@ class PromptStackLoader:
                     if log_warnings:
                         print(f"[Adaptive Prompts] Warning: Undefined stack variable '${var_name}' in '{source_label}' (line: '{text}'). Skipping.")
                     return None
+            elif ch.isascii() and (ch.isalpha() or ch == "_"):
+                ident_end = next_pos + 1
+                while ident_end < n and text[ident_end].isascii() and (text[ident_end].isalnum() or text[ident_end] == "_"):
+                    ident_end += 1
+                var_name = text[next_pos:ident_end]
+                if var_name not in template_vars:
+                    if log_warnings:
+                        print(f"[Adaptive Prompts] Warning: Undefined stack variable '${var_name}' in '{source_label}' (line: '{text}'). Skipping.")
+                    return None
+                replacement = template_vars[var_name]
+                pos = ident_end
             else:
                 if log_warnings:
-                    print(f"[Adaptive Prompts] Warning: Invalid template syntax in '{source_label}' (line: '{text}'): invalid placeholder at position {m.start()}. Use '$$' for a literal '$'. Skipping.")
+                    print(f"[Adaptive Prompts] Warning: Invalid template syntax in '{source_label}' (line: '{text}'): invalid placeholder at position {dollar_idx}. Use '$$' for a literal '$'. Skipping.")
                 return None
 
             total_len += len(replacement)
@@ -595,16 +737,6 @@ class PromptStackLoader:
                     print(f"[Adaptive Prompts] Warning: Substituted line exceeds {cls.MAX_LINE_LEN} character limit in '{source_label}'. Skipping.")
                 return None
             out_parts.append(replacement)
-            pos = m.end()
-
-        tail = text[pos:]
-        if tail:
-            total_len += len(tail)
-            if total_len > cls.MAX_LINE_LEN:
-                if log_warnings:
-                    print(f"[Adaptive Prompts] Warning: Substituted line exceeds {cls.MAX_LINE_LEN} character limit in '{source_label}'. Skipping.")
-                return None
-            out_parts.append(tail)
 
         substituted = "".join(out_parts)
         if "\n" in substituted or "\r" in substituted or "\x00" in substituted:
@@ -1204,7 +1336,27 @@ class PromptStackLoader:
                 continue
             is_random = line.startswith("random:")
             path_str = (line[len("random:"):].strip() if is_random else line).replace("\\", "/")
-            if not path_str or not _is_safe_relative_ref(path_str):
+            if not path_str:
+                continue
+
+            if is_random and cls._has_random_braces(path_str):
+                entries = cls._resolve_random_brace_candidates(path_str, resolved_base_dir, log_warnings=False)
+                for entry in entries:
+                    if entry[0] == "file":
+                        fpath = entry[1]
+                        try:
+                            m.update(f"rand_sel_file:{fpath}:{os.path.getmtime(fpath)}\0".encode("utf-8"))
+                        except OSError:
+                            pass
+                    elif entry[0] == "dir":
+                        for fpath in entry[2]:
+                            try:
+                                m.update(f"rand_sel_dir:{fpath}:{os.path.getmtime(fpath)}\0".encode("utf-8"))
+                            except OSError:
+                                pass
+                continue
+
+            if not _is_safe_relative_ref(path_str):
                 continue
 
             resolved_path = os.path.normpath(os.path.join(resolved_base_dir, path_str))
@@ -1213,18 +1365,11 @@ class PromptStackLoader:
                 continue
 
             if is_random and os.path.isdir(resolved_path):
-                for root, dirs, files in os.walk(resolved_path):
-                    # Filter out "hidden" directories (used for local overrides/drafts)
-                    dirs[:] = sorted(d for d in dirs if not (d.startswith('_') or d.startswith('.')))
-                    for file in sorted(files):
-                        # Filter out "hidden" files so they don't trigger cache invalidation
-                        if file.endswith(".txt") and not (file.startswith('_') or file.startswith('.')):
-                            try:
-                                fpath = os.path.join(root, file)
-                                if _is_safe_path(resolved_path, fpath) and os.path.isfile(fpath):
-                                    m.update(f"rand:{fpath}:{os.path.getmtime(fpath)}\0".encode("utf-8"))
-                            except OSError:
-                                pass
+                for fpath in cls._list_random_files(resolved_path):
+                    try:
+                        m.update(f"rand:{fpath}:{os.path.getmtime(fpath)}\0".encode("utf-8"))
+                    except OSError:
+                        pass
             elif not is_random and os.path.isfile(resolved_path):
                 try:
                     m.update(f"file:{resolved_path}:{os.path.getmtime(resolved_path)}\0".encode("utf-8"))
@@ -1260,19 +1405,121 @@ class PromptStackLoader:
             log_stack_warnings=True,
         )
 
-    def _get_random_file(self, dir_path: str, rng: SeededRandom) -> str:
+    @classmethod
+    def _list_random_files(cls, dir_path: str) -> List[str]:
         candidates = []
         for root, dirs, files in os.walk(dir_path):
             # Exclude "hidden" directories to avoid picking up overrides or drafts
-            dirs[:] = [d for d in dirs if not (d.startswith('_') or d.startswith('.'))]
-            for file in files:
+            dirs[:] = sorted(d for d in dirs if not (d.startswith('_') or d.startswith('.')))
+            for file in sorted(files):
                 # Exclude "hidden" files and verify each candidate is a regular file within dir_path
                 if file.endswith(".txt") and not (file.startswith('_') or file.startswith('.')):
                     candidate = os.path.join(root, file)
                     if _is_safe_path(dir_path, candidate) and os.path.isfile(candidate):
                         candidates.append(candidate)
+        candidates.sort() # Ensure deterministic order across different OSs
+        return candidates
+
+    @classmethod
+    def _resolve_random_brace_candidates(
+        cls,
+        raw_spec: str,
+        resolved_base_dir: str,
+        log_warnings: bool = True,
+    ) -> List[Tuple]:
+        """
+        Parses and security-validates a `random:<prefix>{item1, item2, ...}<suffix>` spec.
+
+        Returns a list of validated entries in written order:
+        - `("file", resolved_file_path)` for explicit file candidates
+        - `("dir", resolved_dir_path, sorted_txt_files)` for directory candidates containing
+          at least one valid non-hidden `.txt` file
+
+        Security:
+        - Rejects unbalanced, nested, or multiple `{...}` groups (prevents Cartesian DoS).
+        - Caps choices at `MAX_RANDOM_CHOICES`.
+        - Enforces `_is_safe_relative_ref` and `_is_safe_path` against BOTH
+          `resolved_base_dir` AND the spec's `anchor_dir` (preventing traversal out of
+          `some_folder` via `../` or symlinks).
+        """
+        parsed = cls._parse_random_brace_spec(raw_spec, log_warnings=log_warnings)
+        if parsed is None:
+            return []
+
+        prefix, items, suffix = parsed
+
+        if "\x00" in prefix or ":" in prefix or prefix.startswith("/"):
+            if log_warnings:
+                print(f"[Adaptive Prompts] Security Warning: random path '{raw_spec}' attempts path traversal. Skipping.")
+            return []
+        if "\x00" in suffix or ":" in suffix:
+            if log_warnings:
+                print(f"[Adaptive Prompts] Security Warning: random path '{raw_spec}' attempts path traversal. Skipping.")
+            return []
+
+        if prefix.endswith("/"):
+            anchor_rel = prefix.rstrip("/") or "."
+        elif "/" in prefix:
+            anchor_rel = prefix.rsplit("/", 1)[0] or "."
+        else:
+            anchor_rel = "."
+
+        if not _is_safe_relative_ref(anchor_rel):
+            if log_warnings:
+                print(f"[Adaptive Prompts] Security Warning: random path '{raw_spec}' attempts path traversal. Skipping.")
+            return []
+
+        resolved_anchor_dir = os.path.normpath(os.path.join(resolved_base_dir, anchor_rel))
+        if not _is_safe_path(resolved_base_dir, resolved_anchor_dir):
+            if log_warnings:
+                print(f"[Adaptive Prompts] Security Warning: random path '{raw_spec}' attempts path traversal. Skipping.")
+            return []
+
+        if not os.path.isdir(resolved_anchor_dir):
+            if log_warnings:
+                print(f"[Adaptive Prompts] Warning: Random path '{resolved_anchor_dir}' is not a valid directory.")
+            return []
+
+        entries = []
+        for item in items:
+            if "\x00" in item or ":" in item:
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Security Warning: random candidate '{item}' attempts path traversal. Skipping.")
+                continue
+            if (not prefix or prefix.endswith("/")) and item.startswith("/"):
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Security Warning: random candidate '{item}' attempts path traversal. Skipping.")
+                continue
+
+            candidate_rel = f"{prefix}{item}{suffix}"
+            if not _is_safe_relative_ref(candidate_rel):
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Security Warning: random candidate '{candidate_rel}' attempts path traversal. Skipping.")
+                continue
+
+            resolved_candidate = os.path.normpath(os.path.join(resolved_base_dir, candidate_rel))
+            if not _is_safe_path(resolved_base_dir, resolved_candidate) or not _is_safe_path(resolved_anchor_dir, resolved_candidate):
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Security Warning: random candidate '{candidate_rel}' attempts path traversal. Skipping.")
+                continue
+
+            if os.path.isfile(resolved_candidate):
+                entries.append(("file", resolved_candidate))
+            elif os.path.isdir(resolved_candidate):
+                dir_files = cls._list_random_files(resolved_candidate)
+                if dir_files:
+                    entries.append(("dir", resolved_candidate, dir_files))
+                elif log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Random candidate directory '{resolved_candidate}' contains no valid .txt files. Skipping.")
+            else:
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Random candidate '{resolved_candidate}' is not a valid file or directory. Skipping.")
+
+        return entries
+
+    def _get_random_file(self, dir_path: str, rng: SeededRandom) -> str:
+        candidates = self._list_random_files(dir_path)
         if candidates:
-            candidates.sort() # Ensure deterministic order across different OSs
             return rng.choice(candidates)
         return ""
 
@@ -1318,6 +1565,16 @@ class PromptStackLoader:
             path_str = (line[len("random:"):].strip() if is_random else line).replace("\\", "/")
             if is_random and not path_str:
                 print("[Adaptive Prompts] Warning: Empty 'random:' directive. Skipping.")
+                continue
+
+            if is_random and self._has_random_braces(path_str):
+                entries = self._resolve_random_brace_candidates(path_str, resolved_base_dir, log_warnings=True)
+                if entries:
+                    chosen = rng.choice(entries)
+                    if chosen[0] == "file":
+                        files_to_process.append(chosen[1])
+                    elif chosen[0] == "dir":
+                        files_to_process.append(rng.choice(chosen[2]))
                 continue
 
             if not _is_safe_relative_ref(path_str):
