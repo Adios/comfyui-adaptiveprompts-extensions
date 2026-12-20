@@ -38,7 +38,7 @@ By leveraging this node, you can transition your workflow into a highly adaptabl
 
 #### Key Features
 *   **Sequential File Processing:** Load and evaluate a list of text files (a "stack") in order. File paths can be relative or specifically pull a random file from a directory.
-*   **Modular Stack Composition (`import:`, `set:`):** Break monolithic stacks into reusable prototypes and building blocks, parameterize them with `set:name=value` and `${name}` placeholders, and import them on demand—eliminating multi-node loader chains and copy-paste drift.
+*   **Modular Stack Composition (`import:`, `set:`, `export:`):** Break monolithic stacks into reusable prototypes and building blocks, parameterize them with local `set:name=value` or cross-node `export:name=value` variables and `${name}` placeholders, and import them on demand—eliminating copy-paste drift across characters and scenes.
 *   **Dynamic Stack Modifiers (`replace:`, `remove:`):** Surgically swap or exclude specific lines in-place across your stack (including lines pulled in via `import:`) without editing the underlying files.
 *   **Hidden Files & Local Overrides:** Any file or directory starting with `_` or `.` is completely hidden from the randomizer. This allows you to safely store specialized states or drafts (e.g., `_explicit_override.txt`) alongside your main prompts, loading them only when you explicitly ask for them!
 *   **Automatic LoRA Tag Extraction:** Any `<lora:name:weight>` tags found within your stacked files are automatically extracted and compiled into a clean `lora_string` output to be sent directly to a LoRA Tag Loader.
@@ -69,14 +69,38 @@ A ready-to-use example workflow is also available: **[Prompt Stack Loader Three 
 
 #### 📜 Stack Commands Reference
 
-Each line in a `stack_file` or `inline_stack` acts as an instruction. Commands are processed in a two-stage pipeline: **Stage 1** recursively expands all `import:` directives in-place, and **Stage 2** applies `remove:` and `replace:` modifiers before resolving `random:` directories.
+Each line in a `stack_file` or `inline_stack` acts as an instruction. Commands are processed in a two-stage pipeline: **Stage 1** evaluates `set:` / `export:` variables and recursively expands `import:` directives in-place, and **Stage 2** applies `remove:` and `replace:` modifiers before resolving `random:` paths.
 
-##### 1. Composition, Template Variables & Selection Commands
+| Command | Scope | Purpose |
+| :--- | :--- | :--- |
+| `set:<name>=<value>` | Local (file & nested imports below) | Defines a local stack template variable (`${name}`, `$name`, `${name:-default}`) |
+| `export:<name>=<value>` / `export:<name>` | Local + downstream nodes via `context` | Exports a stack template variable (or promotes an existing `set:` variable) to `inline_stack` and chained `PromptStackLoader` nodes |
+| `import:<stack_path>` | In-place | Recursively includes another stack file (sandboxed to `base_dir`) |
+| `random:<dir>` / `random:<prefix>{a, b}<suffix>` | Per line | Deterministically picks a `.txt` file from a directory or explicit selection list |
+| `replace:<old>\|<new>` | Current scope subtree | Swaps a matching path, `random:`, or `import:` block in-place |
+| `remove:<target>` | Current scope subtree | Excludes a matching path, `random:`, or `import:` block (and cancels exports inside removed imports) |
+| `# <comment>` | Line | Ignored comment |
 
-- **`set:<name>=<value>`, `${name}`, & `${name:-default}`** — Defines a stack template variable with Bash-style default fallback (`${name}` / `$name` for required slots, `${name:-default}` when unset or empty, and `$$` for a literal `$`).
-  - **Shell-Style Scoping:** A `set:` applies to all lines and `import:` calls **below it** in the same file. Nested imports inherit active variables and may override them for their own subtree, but child `set:` directives **never leak upward** to the parent or sideways into sibling imports.
-  - **Single-Pass, Safe & Loud:** Substitution runs via a pure linear-time dictionary lookup (no `str.format`, no `eval`, no recursion, and defaults are literal strings) on stack lines only—prompt `.txt` file bodies are untouched. Command structures (`set:`, `remove:`, `replace:<old>|<new>`) are parsed before variable substitution so values cannot inject `|` delimiters or hijack plain lines into `set:`/`remove:`/`replace:` commands, and all resolved paths still pass through the exact same sandbox security gate. Undefined required placeholders log a clear warning naming the variable and source file and skip the line.
+##### 1. Template Variables (`set:` & `export:`)
+
+- **`set:<name>=<value>`, `${name}`, & `${name:-default}`** — Defines a **local** stack template variable with Bash-style default fallback (`${name}` / `$name` for required slots, `${name:-default}` when unset or empty, and `$$` for a literal `$`).
+  - **Shell-Style Local Scoping:** A `set:` applies to all lines and `import:` calls **below it** in the same file. Nested imports inherit active variables and may override them for their own subtree, but child `set:` directives **never leak upward** to the parent, sideways into sibling imports, into `inline_stack`, or into downstream nodes.
   - **Values Can Be Paths or Commands:** A variable can hold a path segment (e.g., `set:subject=frieren`) or a path-producing command (e.g., `set:action=random:actions/leisure`), and optional slots can use an empty default (`${optional_extra:-}`) to cleanly omit the line when unset.
+- **`export:<name>=<value>` & `export:<name>`** — Defines (or promotes an existing `set:`) stack template variable that persists into the node's output `context` so downstream chained `PromptStackLoader` nodes (and `inline_stack` within the same node) inherit it automatically.
+  - **Forms:** `export:name=value` assigns `name` locally and exports it; `export:name` (without `=`) promotes an already-defined local `set:` variable; `export:name=` exports an empty string so downstream `${name:-default}` falls back to its default.
+  - **Scoping & Shadowing:**
+    - Within the same node, `export:` obeys the same lexical isolation as `set:` between siblings (an `export:` in `child_a` does not leak sideways into sibling `child_b`'s local scope), while surviving `export:` directives from imported presets accumulate in written execution order for `inline_stack` and downstream nodes.
+    - A downstream node can temporarily shadow an inherited export with local `set:` without mutating the exported value passed on to later nodes, or override it for downstream nodes with a new `export:`.
+    - Fanning one upstream `context` into multiple parallel downstream nodes is side-effect-free (upstream `context` is never mutated in place).
+    - Removing or replacing an `import:` block (`remove:import:a.stack.txt` / `replace:import:a.stack.txt|import:b.stack.txt`) automatically cancels or swaps any `export:` directives inside that block.
+  - **Caching (`IS_CHANGED`):** Both upstream and outgoing exported variables (and the mtimes of files resolved through them) are hashed by `IS_CHANGED`, so ComfyUI automatically invalidates downstream caches whenever an exported variable or its target file changes.
+- **Security & Isolation Guarantees (`set:` & `export:`):**
+  - **Single-Pass, Non-Recursive & Loud:** Substitution runs via a linear-time dictionary lookup (no `str.format`, no `eval`, no recursion, and defaults are literal strings) on stack lines only—prompt `.txt` file bodies are untouched. Command structures (`set:`, `export:`, `remove:`, `replace:<old>|<new>`) are parsed before substitution so values cannot inject `|` delimiters or hijack plain lines into commands. Undefined required placeholders log a clear warning naming the variable and source file and skip the line.
+  - **Strict Sandbox & Cross-Platform Safety:** All paths produced from `set:` or `export:` values still pass through the exact same cross-platform sandbox gate (blocking `../` escapes, symlinks escaping `base_dir`, absolute paths, UNC shares, Windows device namespaces, drive-relative paths, NTFS Alternate Data Streams, reserved Windows device names, and control characters `\n`, `\r`, `\x00`). Exported paths should be written `base_dir`-relative (forward slashes or backslashes are normalized cross-platform).
+  - **Untrusted Context & Prompt-File Isolation:** Exported variables are stored under a reserved internal context key that is stripped before prompt evaluation and re-attached afterward—prompt `.txt` files can neither read nor forge exported variables, and any externally supplied `context` payload is strictly validated for type, identifier syntax, string values, control characters, value length (`<= 1024`), and variable count (`<= 128`).
+
+##### 2. Composition & Selection Commands (`import:` & `random:`)
+
 - **`import:<stack_path>`** — Recursively includes another stack file in-place at the exact position of the `import:` line.
   - **Strict `base_dir` Sandbox:** Unlike the node's top-level `stack_file` input, `import:` is strictly constrained to the node's resolved `base_dir`. For example, if `base_dir` is set to `prompt_examples/arch/illustrious`, `import:` can only load files inside `prompt_examples/arch/illustrious` (escaping via `../`, absolute paths, or symlinks pointing outside `base_dir` are blocked, and files >5MB are skipped).
   - **Cycle & Depth Protection:** The loader tracks the active import chain (`A -> B -> A`) and enforces a maximum nesting depth of 32. Circular imports (direct self-imports, mutual cycles, or symlink loops) are automatically skipped with a console warning, while importing the same snippet twice sequentially in the same stack is allowed and evaluated in order.
@@ -86,7 +110,7 @@ Each line in a `stack_file` or `inline_stack` acts as an instruction. Commands a
   - **Selected Values Mode (`random:some_folder/{a.txt, b.txt, sub_folder/c.txt}`):** Restricts random selection to an explicit comma-separated list of files or subdirectories (also supports prefix/suffix shorthand like `random:lighting/{sunny, cloudy}.txt`, `random:chars/{frieren, fern}/outfit.txt`, root-level `random:{a.txt, b.txt}`, `./` relative prefixes, `${var}` placeholders, and `${slot:-random:lighting/{sunny.txt, rainy.txt}}` defaults).
   - **Security & Scoping:** Only a single `{...}` group is allowed per line (no nested or multi-group Cartesian expansion, capped at 256 choices), and every candidate is strictly sandboxed to both `base_dir` and the prefix folder—candidates cannot traverse outside the prefix folder via `../`, absolute paths, or symlinks. Explicitly listing a hidden file (e.g., `_override.txt`) is permitted, while directory items still ignore hidden `_`/`.` entries inside them.
 
-##### 2. Stack Modifier Commands
+##### 3. Stack Modifier Commands (`replace:` & `remove:`)
 
 Because `import:` directives are resolved bottom-up, `replace:` and `remove:` can target local lines, lines originating inside any imported stack file, or even an entire `import:` block itself:
 
@@ -100,7 +124,7 @@ Because `import:` directives are resolved bottom-up, `replace:` and `remove:` ca
   - **Sequential Execution:** Within a scope, modifiers apply one after another in written order against the evolving stack (not simultaneously against the original lines). Chaining works (`replace:a.txt|b.txt` then `replace:b.txt|c.txt` yields `c.txt`), the first matching `replace:` wins (`replace:a.txt|b.txt` then `replace:a.txt|c.txt` yields `b.txt`), and two-way swaps (`replace:a.txt|b.txt` then `replace:b.txt|a.txt`) produce `a.txt, a.txt` rather than exchanging positions.
   - **Modifier Budget:** At most 256 modifiers are applied per run across all scopes; any beyond that are skipped with a console warning.
 
-##### 3. Comments & Hidden Overrides
+##### 4. Comments & Hidden Overrides
 
 - **`# <comment>`** — Lines starting with `#` are ignored (including commented-out commands like `#import:stacks/draft.txt`).
 - **Hidden Files (`_file.txt`, `_folder/`)** — Prefixing files or directories with `_` or `.` hides them from `random:<folder_path>` while still allowing you to load them *explicitly* by path (e.g., `anime/evangelion/_asuka_override.txt`).
@@ -172,7 +196,28 @@ import:stacks/presets/_portrait_proto.stack.txt
 
 *(If `lighting` or `outfit` is omitted by the caller, `${lighting:-sunny}` and `${outfit:-casual}` automatically fall back to `sunny` and `casual`, while `${optional_finish:-}` cleanly omits the line.)*
 
-If you need to inspect the exact final file order produced by nested `import:`, `set:`, and `replace:` directives, enable **Settings → Adaptive Prompts Extensions → Debugging → Log Resolved Stack** in ComfyUI to print the numbered resolved stack to the console on the next node execution (toggling this setting does not change the node UI or invalidate downstream caches).
+### 🚀 Cross-Node Shared Storyboards (`export:` + Chained Loaders)
+
+When multiple characters share the exact same multi-cut storyboard (e.g., 10 downstream Node 2 loaders for different camera angles or acts), use `export:` in Node 1 (`base.stack.txt`) to pass character- or scene-specific overrides directly to generic downstream storyboard stacks—eliminating per-character cut wrapper files:
+
+```text
+# Node 1: projects/frieren_winter/base.stack.txt
+anime/frieren/identity.txt
+outfits/indoor_sweater.txt
+export:outdoor_outfit=random:outfits/winter_coats/{01, 02}.txt
+export:lighting_override=lighting/snowy_night.txt
+```
+
+```text
+# Node 2 (shared directly by ALL characters): stacks/storyboards/outdoor_walk.stack.txt
+${outdoor_outfit:-outfits/default_coat.txt}
+${lighting_override:-lighting/daylight.txt}
+actions/walking_together.txt
+```
+
+Because Node 1 exports `outdoor_outfit` and `lighting_override` through `context`, every Node 2 in your workflow can point directly to the shared `stacks/storyboards/*.stack.txt` files—switching characters only requires swapping Node 1's `base.stack.txt`.
+
+If you need to inspect the exact final file order produced by nested `import:`, `set:`, `export:`, and `replace:` directives, enable **Settings → Adaptive Prompts Extensions → Debugging → Log Resolved Stack** in ComfyUI to print the numbered resolved stack to the console on the next node execution (toggling this setting does not change the node UI or invalidate downstream caches).
 
 ### 🧱 Modular Stack Composition: Combining `import:` with `replace:` & `remove:`
 

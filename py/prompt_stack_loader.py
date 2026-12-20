@@ -306,7 +306,7 @@ class PromptStackLoader:
                 "inline_stack": ("STRING", {
                     "multiline": True,
                     "default": "",
-                    "tooltip": "List of text paths to load sequentially (relative resolve against base_dir).\n- Use 'set:name=value' and '${name}' for template placeholders.\n- Use 'import:path' to include another stack file.\n- Use 'random:folder' or 'random:folder/{a.txt, b.txt}' to pick a random file.\n- Prefix with 'remove:' to exclude a path.\n- Use 'replace:old|new' to swap a path in-place.\n- Lines starting with # are ignored."
+                    "tooltip": "List of text paths to load sequentially (relative resolve against base_dir).\n- Use 'set:name=value' (local) or 'export:name=value' (inherited by downstream nodes via context) with '${name}' placeholders.\n- Use 'import:path' to include another stack file.\n- Use 'random:folder' or 'random:folder/{a.txt, b.txt}' to pick a random file.\n- Prefix with 'remove:' to exclude a path.\n- Use 'replace:old|new' to swap a path in-place.\n- Lines starting with # are ignored."
                 }),
                 "override_context": ("BOOLEAN", {
                     "default": False,
@@ -381,6 +381,8 @@ class PromptStackLoader:
     _VAR_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
     _IMPORT_BEGIN_PREFIX = "__ps_begin_import__:"
     _IMPORT_END_PREFIX = "__ps_end_import__:"
+    _EXPORT_MARKER_PREFIX = "__ps_export__:"
+    _EXPORTED_VARS_CONTEXT_KEY = "__ps_exported_vars__"
 
     @classmethod
     def _new_expansion_budget(cls) -> dict:
@@ -517,7 +519,7 @@ class PromptStackLoader:
         so that `./` and `../` paths are anchored to `current_dir`.
         """
         clean = raw_line.strip()
-        if not clean or clean.startswith("#") or cls._is_import_marker(clean):
+        if not clean or clean.startswith("#") or cls._is_internal_marker(clean):
             return raw_line
         if clean.startswith("remove:"):
             target = clean[len("remove:"):].strip()
@@ -585,6 +587,10 @@ class PromptStackLoader:
         return clean_line.startswith("set:")
 
     @classmethod
+    def _is_export_line(cls, clean_line: str) -> bool:
+        return clean_line.startswith("export:")
+
+    @classmethod
     def _parse_set_directive(cls, clean_line: str) -> Optional[Tuple[str, str]]:
         """
         Parses a `set:<name>=<value>` line into `(name, raw_value)`, or returns None
@@ -600,6 +606,109 @@ class PromptStackLoader:
         if not name or not cls._VAR_NAME_RE.match(name):
             return None
         return (name, raw_value)
+
+    @classmethod
+    def _parse_export_directive(cls, clean_line: str) -> Optional[Tuple[str, Optional[str]]]:
+        """
+        Parses an `export:<name>=<value>` line into `(name, raw_value)` or an
+        `export:<name>` promotion line into `(name, None)`. Returns None if the
+        directive is malformed or the variable name is not a valid identifier.
+        """
+        if not clean_line.startswith("export:"):
+            return None
+        body = clean_line[len("export:"):]
+        if "=" in body:
+            name_part, val_part = body.split("=", 1)
+            name = name_part.strip()
+            raw_value = val_part.strip()
+            if not name or not cls._VAR_NAME_RE.match(name):
+                return None
+            return (name, raw_value)
+        name = body.strip()
+        if not name or not cls._VAR_NAME_RE.match(name):
+            return None
+        return (name, None)
+
+    @classmethod
+    def _extract_exported_vars(cls, context: Optional[dict], log_warnings: bool = True) -> dict:
+        """
+        Safely extracts and strictly validates exported stack variables passed via
+        upstream `context[cls._EXPORTED_VARS_CONTEXT_KEY]`.
+
+        Security:
+        - Treats incoming `context` as untrusted input.
+        - Rejects non-dict containers, invalid identifier names, non-string values,
+          control characters (`\\n`, `\\r`, `\\x00`), values exceeding `MAX_VAR_VALUE_LEN`,
+          and entries beyond `MAX_TEMPLATE_VARS`.
+        """
+        if not context or not isinstance(context, (dict, UserDict)):
+            return {}
+        raw_exports = context.get(cls._EXPORTED_VARS_CONTEXT_KEY)
+        if raw_exports is None:
+            return {}
+        if not isinstance(raw_exports, (dict, UserDict)):
+            if log_warnings:
+                print(f"[Adaptive Prompts] Warning: Invalid exported variables payload in context (expected dict). Ignoring.")
+            return {}
+
+        validated = {}
+        for k, v in raw_exports.items():
+            if len(validated) >= cls.MAX_TEMPLATE_VARS:
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Maximum exported variables ({cls.MAX_TEMPLATE_VARS}) exceeded in upstream context. Truncating excess entries.")
+                break
+            if not isinstance(k, str) or not cls._VAR_NAME_RE.match(k):
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Invalid exported variable name '{k}' in upstream context. Skipping.")
+                continue
+            if not isinstance(v, str):
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Non-string value for exported variable '{k}' in upstream context. Skipping.")
+                continue
+            if "\n" in v or "\r" in v or "\x00" in v:
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Exported variable '{k}' contains control characters in upstream context. Skipping.")
+                continue
+            if len(v) > cls.MAX_VAR_VALUE_LEN:
+                if log_warnings:
+                    print(f"[Adaptive Prompts] Warning: Exported variable '{k}' exceeds {cls.MAX_VAR_VALUE_LEN} character limit in upstream context. Skipping.")
+                continue
+            validated[k] = v
+        return validated
+
+    @classmethod
+    def _collect_exported_vars(
+        cls,
+        lines: List[str],
+        base_exports: Optional[dict] = None,
+        log_warnings: bool = True,
+    ) -> dict:
+        """
+        Collects final exported variables in execution order from internal
+        `_EXPORT_MARKER_PREFIX` records surviving after all `remove:`/`replace:`
+        modifiers have been applied.
+        """
+        exported = dict(base_exports) if base_exports else {}
+        limit_warned = False
+        for line in lines:
+            stripped = line.strip()
+            if not cls._is_export_marker(stripped):
+                continue
+            payload = stripped[len(cls._EXPORT_MARKER_PREFIX):]
+            if "=" not in payload:
+                continue
+            name, val = payload.split("=", 1)
+            if not cls._VAR_NAME_RE.match(name):
+                continue
+            if "\n" in val or "\r" in val or "\x00" in val or len(val) > cls.MAX_VAR_VALUE_LEN:
+                continue
+            if name not in exported and len(exported) >= cls.MAX_TEMPLATE_VARS:
+                if log_warnings and not limit_warned:
+                    print(f"[Adaptive Prompts] Warning: Maximum exported variables ({cls.MAX_TEMPLATE_VARS}) exceeded at '{name}'. Skipping remaining new exports.")
+                    limit_warned = True
+                continue
+            exported[name] = val
+        return exported
 
     @classmethod
     def _substitute_template_line(
@@ -754,9 +863,10 @@ class PromptStackLoader:
         return bool(
             operand
             and not operand.startswith("#")
-            and not cls._is_import_marker(operand)
+            and not cls._is_internal_marker(operand)
             and not cls._is_modifier_line(operand)
             and not cls._is_set_line(operand)
+            and not cls._is_export_line(operand)
         )
 
     @classmethod
@@ -799,6 +909,14 @@ class PromptStackLoader:
     @classmethod
     def _is_import_marker(cls, line: str) -> bool:
         return line.startswith(cls._IMPORT_BEGIN_PREFIX) or line.startswith(cls._IMPORT_END_PREFIX)
+
+    @classmethod
+    def _is_export_marker(cls, line: str) -> bool:
+        return line.startswith(cls._EXPORT_MARKER_PREFIX)
+
+    @classmethod
+    def _is_internal_marker(cls, line: str) -> bool:
+        return cls._is_import_marker(line) or cls._is_export_marker(line)
 
     @classmethod
     def _apply_modifiers_to_lines(
@@ -850,7 +968,7 @@ class PromptStackLoader:
             keys = set()
             for line_item in line_list:
                 s = line_item.strip()
-                keys.add(s if cls._is_import_marker(s) else _match_key(s))
+                keys.add(s if cls._is_internal_marker(s) else _match_key(s))
             return keys
 
         current_lines = list(lines)
@@ -939,7 +1057,7 @@ class PromptStackLoader:
                         continue
 
                     # Case B: Matches an unexpanded `import:` line directly
-                    is_marker = cls._is_import_marker(stripped)
+                    is_marker = cls._is_internal_marker(stripped)
                     if not is_marker and _match_key(stripped) == target_key:
                         matched = True
                         if mod_type == "replace":
@@ -950,7 +1068,7 @@ class PromptStackLoader:
             else:
                 for item in current_lines:
                     stripped = item.strip()
-                    if cls._is_import_marker(stripped):
+                    if cls._is_internal_marker(stripped):
                         _append_existing(item, True)
                         continue
                     if _match_key(stripped) == target_key:
@@ -1036,7 +1154,7 @@ class PromptStackLoader:
         expanded = list(prefix_lines) if prefix_lines else []
         for line in raw_lines:
             clean_line = line.strip()
-            if not clean_line or clean_line.startswith("#") or cls._is_import_marker(clean_line):
+            if not clean_line or clean_line.startswith("#") or cls._is_internal_marker(clean_line):
                 continue
 
             if cls._is_set_line(clean_line):
@@ -1058,6 +1176,39 @@ class PromptStackLoader:
                         print(f"[Adaptive Prompts] Warning: Value for stack variable '{var_name}' exceeds {cls.MAX_VAR_VALUE_LEN} character limit in '{source_label}'. Skipping.")
                     continue
                 local_vars[var_name] = resolved_val
+                continue
+
+            if cls._is_export_line(clean_line):
+                parsed_export = cls._parse_export_directive(clean_line)
+                if parsed_export is None:
+                    if log_unused:
+                        print(f"[Adaptive Prompts] Warning: Invalid 'export:' directive '{clean_line}' in '{source_label}'. Expected 'export:name=value' or 'export:name'. Skipping.")
+                    continue
+                var_name, raw_val = parsed_export
+                if raw_val is None:
+                    if var_name not in local_vars:
+                        if log_unused:
+                            print(f"[Adaptive Prompts] Warning: Cannot export undefined stack variable '{var_name}' in '{source_label}'. Skipping.")
+                        continue
+                    resolved_val = local_vars[var_name]
+                else:
+                    if var_name not in local_vars and len(local_vars) >= cls.MAX_TEMPLATE_VARS:
+                        if log_unused:
+                            print(f"[Adaptive Prompts] Warning: Maximum template variables ({cls.MAX_TEMPLATE_VARS}) exceeded at '{var_name}' in '{source_label}'. Skipping.")
+                        continue
+                    resolved_val = cls._substitute_template_line(raw_val, local_vars, source_label, log_warnings=log_unused)
+                    if resolved_val is None:
+                        continue
+                    if len(resolved_val) > cls.MAX_VAR_VALUE_LEN:
+                        if log_unused:
+                            print(f"[Adaptive Prompts] Warning: Value for exported stack variable '{var_name}' exceeds {cls.MAX_VAR_VALUE_LEN} character limit in '{source_label}'. Skipping.")
+                        continue
+                    local_vars[var_name] = resolved_val
+                if len(expanded) < cls.MAX_EXPANDED_LINES:
+                    expanded.append(f"{cls._EXPORT_MARKER_PREFIX}{var_name}={resolved_val}")
+                elif not budget["line_limit_warned"]:
+                    print(f"[Adaptive Prompts] Warning: Maximum expanded stack lines ({cls.MAX_EXPANDED_LINES}) exceeded. Truncating excess lines.")
+                    budget["line_limit_warned"] = True
                 continue
 
             # Parse command structure BEFORE template substitution (prepared-statement
@@ -1105,9 +1256,9 @@ class PromptStackLoader:
                 substituted = substituted.strip()
             else:
                 substituted = clean_line
-            if not substituted or substituted.startswith("#") or cls._is_import_marker(substituted):
+            if not substituted or substituted.startswith("#") or cls._is_internal_marker(substituted):
                 continue
-            if cls._is_set_line(substituted) or cls._is_modifier_line(substituted):
+            if cls._is_set_line(substituted) or cls._is_export_line(substituted) or cls._is_modifier_line(substituted):
                 if log_unused:
                     print(f"[Adaptive Prompts] Warning: Command directive cannot be injected via template substitution in '{source_label}' (line: '{clean_line}'). Skipping.")
                 continue
@@ -1221,6 +1372,7 @@ class PromptStackLoader:
         visited_stack_files: List[str] = None,
         log_unused: bool = True,
         log_stack_warnings: bool = True,
+        initial_template_vars: Optional[dict] = None,
     ) -> List[str]:
         """
         Shared root-level stack resolution for both `_resolve_paths()` and `IS_CHANGED()`.
@@ -1230,6 +1382,11 @@ class PromptStackLoader:
         internal `remove:`/`replace:` modifiers do not leak onto `inline_stack`), then
         evaluates `inline_stack` as an outer scope anchored to `resolved_base_dir` that
         can still modify lines and `import:` blocks produced by `stack_file`.
+
+        Variables inherited via `initial_template_vars` (from upstream `export:` directives)
+        are visible to both `stack_file` and `inline_stack`. Local `set:` directives in
+        `stack_file` never leak into `inline_stack`, while `export:` directives surviving
+        `stack_file` are visible to `inline_stack` and downstream nodes.
         """
         node_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         budget = cls._new_expansion_budget()
@@ -1276,6 +1433,7 @@ class PromptStackLoader:
                                 log_unused=log_unused,
                                 current_dir=stack_current_dir,
                                 budget=budget,
+                                template_vars=initial_template_vars,
                                 source_label=raw_stack_file,
                             )
                     except (OSError, UnicodeDecodeError) as e:
@@ -1285,6 +1443,11 @@ class PromptStackLoader:
                     print(f"[Adaptive Prompts] Warning: Could not read stack file '{stack_path}': not a valid file.")
 
         if inline_stack:
+            inline_initial_vars = cls._collect_exported_vars(
+                stack_expanded,
+                base_exports=initial_template_vars,
+                log_warnings=log_unused,
+            )
             return cls._expand_import_lines(
                 inline_stack.splitlines(),
                 resolved_base_dir,
@@ -1295,6 +1458,7 @@ class PromptStackLoader:
                 current_dir=resolved_base_dir,
                 prefix_lines=stack_expanded,
                 budget=budget,
+                template_vars=inline_initial_vars,
                 source_label="inline_stack",
             )
 
@@ -1306,6 +1470,9 @@ class PromptStackLoader:
         m = hashlib.sha256()
 
         resolved_base_dir = cls._resolve_base_dir(base_dir)
+        inherited_exports = cls._extract_exported_vars(context, log_warnings=False)
+        for k in sorted(inherited_exports):
+            m.update(f"in_export:{k}={inherited_exports[k]}\0".encode("utf-8"))
 
         config_path = os.path.join(adaptive_prompts_dir, "config.json")
         if os.path.isfile(config_path):
@@ -1322,7 +1489,12 @@ class PromptStackLoader:
             visited_stack_files=visited_stack_files,
             log_unused=False,
             log_stack_warnings=False,
+            initial_template_vars=inherited_exports,
         )
+
+        final_exports = cls._collect_exported_vars(paths, base_exports=inherited_exports, log_warnings=False)
+        for k in sorted(final_exports):
+            m.update(f"out_export:{k}={final_exports[k]}\0".encode("utf-8"))
 
         for imp_path in visited_stack_files:
             try:
@@ -1332,7 +1504,7 @@ class PromptStackLoader:
 
         for line in paths:
             line = line.strip()
-            if not line or line.startswith("#") or cls._is_import_marker(line) or cls._is_modifier_line(line):
+            if not line or line.startswith("#") or cls._is_internal_marker(line) or cls._is_modifier_line(line):
                 continue
             is_random = line.startswith("random:")
             path_str = (line[len("random:"):].strip() if is_random else line).replace("\\", "/")
@@ -1382,7 +1554,13 @@ class PromptStackLoader:
     FUNCTION = "process"
     CATEGORY = "adaptiveprompts/generation"
 
-    def _resolve_paths(self, base_dir: str, stack_file: str, inline_stack: str) -> List[str]:
+    def _resolve_paths(
+        self,
+        base_dir: str,
+        stack_file: str,
+        inline_stack: str,
+        initial_template_vars: Optional[dict] = None,
+    ) -> List[str]:
         """
         Resolves and loads the contents of the `stack_file` and `inline_stack`,
         recursively expanding any `import:` directives in-place.
@@ -1403,6 +1581,7 @@ class PromptStackLoader:
             visited_stack_files=None,
             log_unused=True,
             log_stack_warnings=True,
+            initial_template_vars=initial_template_vars,
         )
 
     @classmethod
@@ -1557,8 +1736,8 @@ class PromptStackLoader:
         files_to_process = []
         for line in valid_lines:
             line = line.strip()
-            # Filter empty lines, comments, and internal import boundary markers
-            if not line or line.startswith("#") or self._is_import_marker(line):
+            # Filter empty lines, comments, and internal import/export markers
+            if not line or line.startswith("#") or self._is_internal_marker(line):
                 continue
 
             is_random = line.startswith("random:")
@@ -1764,8 +1943,19 @@ class PromptStackLoader:
         rng = SeededRandom(seed)
 
         resolved_base_dir = self._resolve_base_dir(base_dir)
+        inherited_exports = self._extract_exported_vars(context, log_warnings=True)
 
-        raw_lines = self._resolve_paths(resolved_base_dir, stack_file, inline_stack)
+        raw_lines = self._resolve_paths(
+            resolved_base_dir,
+            stack_file,
+            inline_stack,
+            initial_template_vars=inherited_exports,
+        )
+        final_exports = self._collect_exported_vars(
+            raw_lines,
+            base_exports=inherited_exports,
+            log_warnings=True,
+        )
         files_to_process = self._build_final_file_list(raw_lines, resolved_base_dir, rng)
 
         if self._debug_log:
@@ -1779,7 +1969,10 @@ class PromptStackLoader:
 
         current_context = {}
         if context is not None:
-            current_context = _normalize_input_context(context)
+            filtered_context = {
+                k: v for k, v in context.items() if k != self._EXPORTED_VARS_CONTEXT_KEY
+            }
+            current_context = _normalize_input_context(filtered_context)
 
         lora_tags = []
         accumulated_prompts = []
@@ -1790,6 +1983,9 @@ class PromptStackLoader:
                 accumulated_prompts.append(evaluated_text)
             lora_tags.extend(file_loras)
 
+        # Strip any reserved key a prompt file may have attempted to write into context
+        current_context.pop(self._EXPORTED_VARS_CONTEXT_KEY, None)
+
         # Ensure context buckets are normalized
         for k, v in list(current_context.items()):
             if isinstance(v, _OverrideBucket):
@@ -1799,6 +1995,9 @@ class PromptStackLoader:
                     current_context[k] = dict(v)
                 else:
                     current_context[k] = _ensure_bucket_dict(v)
+
+        if final_exports:
+            current_context[self._EXPORTED_VARS_CONTEXT_KEY] = final_exports
 
         lora_string = " ".join(lora_tags)
         final_prompt_string = ", ".join(accumulated_prompts)
